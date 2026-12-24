@@ -8,12 +8,17 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
-VEHICLES = ("car","suv","van")
+VEHICLES = ("car","suv","van","sprinter","box","pickup")
 DEFAULTS = {
     "car":dict(min_pay=40,min_net_mile=1.5,min_net_hour=25,max_pickup=12,max_miles=100,cost_mile=.40),
     "suv":dict(min_pay=55,min_net_mile=1.65,min_net_hour=30,max_pickup=15,max_miles=120,cost_mile=.52),
     "van":dict(min_pay=75,min_net_mile=2,min_net_hour=35,max_pickup=15,max_miles=150,cost_mile=.67),
 }
+DEFAULTS.update({
+    "sprinter":dict(min_pay=85,min_net_mile=2,min_net_hour=38,max_pickup=25,max_miles=300,cost_mile=.75),
+    "box":dict(min_pay=120,min_net_mile=2.25,min_net_hour=45,max_pickup=30,max_miles=400,cost_mile=1.12),
+    "pickup":dict(min_pay=65,min_net_mile=1.65,min_net_hour=32,max_pickup=20,max_miles=200,cost_mile=.65),
+})
 # Each route is explicitly synthetic; cities are examples, never live geolocation.
 SAMPLES = [
     ("Newark","Edison",8,26,8,125,8,55,"van"),
@@ -25,9 +30,18 @@ SAMPLES = [
     ("Bayonne","Woodbridge",6,23,8,138,5,60,"van"),
     ("Kearny","Westfield",19,17,7,72,3,58,"car"),
     ("Newark","Morristown",5,22,6,112,2,50,"suv"),
+    ("Newark","Philadelphia",9,84,15,350,12,130,"sprinter"),
+    ("Philadelphia","Newark",8,84,10,320,12,125,"sprinter"),
+    ("Elizabeth","Trenton",12,49,10,340,15,100,"box"),
+    ("Trenton","Elizabeth",8,49,9,320,15,100,"box"),
+    ("Jersey City","Edison",7,30,8,155,5,65,"pickup"),
+    ("Edison","Jersey City",5,30,8,155,5,65,"pickup"),
+    ("Edison","Newark",5,26,8,140,4,55,"van"),
+    ("New Brunswick","Union",6,22,5,125,3,50,"suv"),
+    ("Jersey City","Elizabeth",4,16,5,95,4,44,"car"),
 ]
 # New profiles itemize vehicle costs; legacy profiles retain their original combined rate.
-for v,mpg,wear in (("car",28,.275),("suv",20,.345),("van",14,.42)):
+for v,mpg,wear in (("car",28,.275),("suv",20,.345),("van",14,.42),("sprinter",16,.42),("box",9,.65),("pickup",16,.38)):
     DEFAULTS[v].update(cost_mode=1,mpg=mpg,fuel_price=3.5,wear_mile=wear,avg_speed=35,service_minutes=15)
 EXTRA = ("cost_mode","mpg","fuel_price","wear_mile","avg_speed","service_minutes")
 RANGES = dict(cost_mode=(0,1),mpg=(1,100),fuel_price=(0,25),wear_mile=(0,20),avg_speed=(5,70),service_minutes=(0,180),min_pay=(0,10000),min_net_mile=(0,100),min_net_hour=(0,1000),max_pickup=(1,500),max_miles=(1,1000),cost_mile=(0,20))
@@ -73,6 +87,11 @@ class Store:
             cols={r["name"] for r in db.execute("PRAGMA table_info(offers)")}
             if "due_at" not in cols: db.execute("ALTER TABLE offers ADD COLUMN due_at REAL")
             if "sim_speed" not in cols: db.execute("ALTER TABLE offers ADD COLUMN sim_speed REAL")
+            for name, definition in (("source","TEXT NOT NULL DEFAULT 'synthetic'"),("weight","REAL"),("length","REAL"),("width","REAL"),("height","REAL"),("cargo","TEXT")):
+                if name not in cols: db.execute("ALTER TABLE offers ADD COLUMN "+name+" "+definition)
+            db.execute("CREATE INDEX IF NOT EXISTS offers_status_due ON offers(status,due_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS offers_status_vehicle ON offers(status,vehicle,created)")
+            db.execute("CREATE INDEX IF NOT EXISTS offers_status_completed ON offers(status,completed_at)")
             # Recover the actual original rate from the V1.4 deadline, not the current setting.
             for r in db.execute("SELECT * FROM offers WHERE status='accepted' AND sim_speed IS NULL AND due_at IS NOT NULL"):
                 m=json.loads(r["accepted_metrics"] or "{}")
@@ -84,9 +103,13 @@ class Store:
             db.execute("UPDATE offers SET due_at=accepted_at+20 WHERE status='accepted' AND due_at IS NULL")
             profiles=self.config(db)["profiles"]
             for v in VEHICLES:
-                if "cost_mode" not in profiles[v]:
+                if v not in profiles: profiles[v]=dict(DEFAULTS[v])
+                elif "cost_mode" not in profiles[v]:
                     profiles[v]={**DEFAULTS[v],**profiles[v],"cost_mode":0}
             self.put(db,"profiles",profiles)
+            for key,default in (("goals",150),("weekly_goals",750)):
+                values=self.config(db)[key]
+                self.put(db,key,{**{v:default for v in VEHICLES},**values})
             # Explicitly resume on restart; never start automatically.
             for k in ("running","auto"): db.execute("UPDATE settings SET value='false' WHERE key=?",(k,))
     @contextmanager
@@ -161,7 +184,8 @@ class Store:
     def add(self,db,now,sample=None):
         s=sample or random.choice(SAMPLES)
         o,d,p,l,r,pay,t,m,v=s
-        return db.execute("INSERT INTO offers(created,expires,vehicle,origin,destination,pickup,loaded,return_mi,pay,tolls,minutes) VALUES (?,?,?,?,?,?,?,?,?,?,?)",(now,now+75,v,o,d,p,l,r,pay,t,m)).lastrowid
+        weight,length,width,height={"car":(60,24,18,12),"suv":(180,40,28,24),"van":(500,48,40,42),"sprinter":(900,72,40,48),"box":(1800,96,48,60),"pickup":(300,48,36,24)}[v]
+        return db.execute("INSERT INTO offers(created,expires,vehicle,origin,destination,pickup,loaded,return_mi,pay,tolls,minutes,weight,length,width,height,cargo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(now,now+75,v,o,d,p,l,r,pay,t,m,weight,length,width,height,"General freight (demo)")).lastrowid
     def accept(self,db,id,method,now):
         self.expire(db,now)
         c=self.config(db)
@@ -180,13 +204,13 @@ class Store:
         with self.lock,self.db() as db:
             self.expire(db,now); c=self.config(db)
             if not c["running"]: return None
-            last=db.execute("SELECT MAX(created) AS latest FROM offers").fetchone()["latest"]
+            last=db.execute("SELECT MAX(created) AS latest FROM offers WHERE source='synthetic'").fetchone()["latest"]
             new=None
             if force or last is None or now-last>=15:
                 new=self.add(db,now,sample or random.choice([x for x in SAMPLES if x[-1]==c["vehicle"]]))
             if c["auto"] and not db.execute("SELECT 1 FROM offers WHERE status='accepted'").fetchone():
                 candidates=[]
-                for o in db.execute("SELECT * FROM offers WHERE status='open' AND expires>? AND vehicle=?",(now,c["vehicle"])):
+                for o in db.execute("SELECT * FROM offers WHERE status='open' AND expires>? AND vehicle=? AND source='synthetic'",(now,c["vehicle"])):
                     e=evaluate(o,c["profiles"][c["vehicle"]],c["vehicle"])
                     if e["eligible"]: candidates.append((e["score"],e["per_hour"],e["net"],o["id"]))
                 if candidates: self.accept(db,max(candidates)[3],"auto_sim",now)
@@ -241,14 +265,53 @@ class Store:
                 progress=max(0,min(100,100*(1-rem/total))) if rem is not None else max(0,min(100,100*(1-wall/max(1,a["due_at"]-a["accepted_at"]))))
                 delivery=dict(id=a["id"],vehicle=a["vehicle"],origin=a["origin"],destination=a["destination"],pay=a["pay"],metrics=m,due_at=a["due_at"],speed=a["sim_speed"],remaining=wall,sim_remaining=rem,total_sim_seconds=total,progress=progress)
 
-            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
+            board=[]
+            for r in db.execute("SELECT * FROM offers WHERE status='open' AND vehicle=? ORDER BY created DESC,id DESC",(v,)):
+                x=dict(r);x.pop("accepted_metrics");x["metrics"]=evaluate(r,c["profiles"][v],v);board.append(x)
+            finance={}
+            for period,cut in (("day",now-86400),("week",now-604800),("month",now-2592000),("all",0)):
+                grouped={k:dict(completed=0,gross=0,net=0,costs=0,fuel=0,wear=0,tolls=0,miles=0,minutes=0,unitemized=0,legacy=0) for k in VEHICLES}
+                for r in db.execute("SELECT * FROM offers WHERE status='completed' AND completed_at>=? AND completed_at<=?",(cut,now)):
+                    m=json.loads(r["accepted_metrics"] or "{}");g=grouped[r["vehicle"]]
+                    g["completed"]+=1;g["gross"]+=r["pay"] or 0;g["net"]+=m.get("net",0)
+                    if m.get("version")!=3:g["legacy"]+=1
+                    g["costs"]+=m.get("costs",(r["pay"] or 0)-m.get("net",0));g["miles"]+=m.get("miles",0);g["minutes"]+=m.get("minutes",0)
+                    if m.get("fuel") is None or m.get("wear") is None:g["unitemized"]+=1
+                    else:g["fuel"]+=m["fuel"];g["wear"]+=m["wear"]
+                    g["tolls"]+=m.get("tolls",r["tolls"] or 0)
+                finance[period]={v:{k:round(n,2) for k,n in g.items()} for v,g in grouped.items()}
+            return dict(config=c,offers=records,board=board,finance=finance,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
+    def add_manual_load(self,data,now=None):
+        now=time.time() if now is None else now
+        required={"origin","destination","vehicle","pickup","loaded","return_mi","pay","tolls","minutes","weight","length","width","height","cargo"}
+        if set(data)!=required:raise ValueError("Invalid load fields")
+        if data["vehicle"] not in VEHICLES:raise ValueError("Invalid vehicle")
+        for k in ("origin","destination","cargo"):
+            if not isinstance(data[k],str) or not 1<=len(data[k].strip())<=100 or any(ord(c)<32 for c in data[k]):raise ValueError("Invalid "+k)
+        limits={"pickup":(0,500),"loaded":(.01,1000),"return_mi":(0,1000),"pay":(0,10000),"tolls":(0,1000),"minutes":(0,1440),"weight":(0,50000),"length":(0,600),"width":(0,200),"height":(0,200)}
+        for k,(lo,hi) in limits.items():
+            x=data[k]
+            if k in ("weight","length","width","height") and x is None:continue
+            if type(x) not in (int,float) or not math.isfinite(x) or not lo<=x<=hi:raise ValueError("Invalid "+k)
+        with self.lock,self.db() as db:
+            self.expire(db,now)
+            if db.execute("SELECT COUNT(*) FROM offers WHERE source='manual' AND status='open'").fetchone()[0]>=200:raise ValueError("Manual board limit: 200 open loads")
+            fields=("vehicle","origin","destination","pickup","loaded","return_mi","pay","tolls","minutes","weight","length","width","height","cargo")
+            values=[data[k].strip() if isinstance(data[k],str) else data[k] for k in fields]
+            return db.execute("INSERT INTO offers(created,expires,source,"+",".join(fields)+") VALUES (?,?,?,"+",".join("?" for _ in fields)+")",(now,now+7*86400,"manual",*values)).lastrowid
+    def remove_manual_load(self,id,now=None):
+        with self.lock,self.db() as db:
+            self.expire(db,time.time() if now is None else now)
+            if db.execute("UPDATE offers SET status='withdrawn' WHERE id=? AND source='manual' AND status='open'",(id,)).rowcount!=1:raise ValueError("Manual load unavailable")
     def export(self):
         with self.lock,self.db() as db:
             out=io.StringIO();w=csv.writer(out)
-            w.writerow(["id","mode","created_utc","vehicle","origin","destination","payout","status","method","estimated_net","net_per_mile","net_per_hour","model_version","return_miles","estimated_minutes","fuel","wear","tolls","due_utc"])
+            w.writerow(["id","mode","created_utc","vehicle","origin","destination","payout","status","method","estimated_net","net_per_mile","net_per_hour","model_version","return_miles","estimated_minutes","fuel","wear","tolls","due_utc","source","weight_lb","length_in","width_in","height_in","cargo"])
+            def cell(x):
+                return "'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x
             for r in db.execute("SELECT * FROM offers ORDER BY id"):
                 m=json.loads(r["accepted_metrics"]) if r["accepted_metrics"] else {}
-                w.writerow([r["id"],"SIMULATION",utc(r["created"]),r["vehicle"],r["origin"],r["destination"],r["pay"],r["status"],r["method"] or "",m.get("net",""),m.get("per_mile",""),m.get("per_hour",""),m.get("version",2),r["return_mi"],m.get("minutes",r["minutes"]),m.get("fuel",""),m.get("wear",""),r["tolls"],utc(r["due_at"]) if r["due_at"] else ""])
+                w.writerow([r["id"],"SIMULATION",utc(r["created"]),r["vehicle"],cell(r["origin"]),cell(r["destination"]),r["pay"],r["status"],r["method"] or "",m.get("net",""),m.get("per_mile",""),m.get("per_hour",""),m.get("version",2),r["return_mi"],m.get("minutes",r["minutes"]),m.get("fuel",""),m.get("wear",""),r["tolls"],utc(r["due_at"]) if r["due_at"] else "",r["source"],r["weight"],r["length"],r["width"],r["height"],cell(r["cargo"])])
             return out.getvalue()
 def totp(secret,step):
     key=base64.b32decode(secret.upper()+"="*((-len(secret))%8),casefold=True)
