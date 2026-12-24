@@ -1,5 +1,6 @@
 """Cassali Driver Bot. Self-contained simulation; no external HTTP clients."""
 import base64, csv, hashlib, hmac, io, json, math, random, sqlite3, threading, time
+from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
@@ -54,7 +55,9 @@ def evaluate(o,p,vehicle):
         return max(0,min(1,value/target)) if target>0 else float(value>=0)
     # Transparent weighted score; all hard filters must pass regardless of score.
     score=round(100*(.20*rules["vehicle"]+.10*ratio(o["pay"],p["min_pay"])+.10*min(1,p["max_pickup"]/max(o["pickup"],.01))+.05*min(1,p["max_miles"]/miles)+.25*ratio(net/miles,p["min_net_mile"]*1.25)+.25*ratio(net*60/minutes,p["min_net_hour"]*1.25)+.05*rules["positive"]))
-    return dict(version=3,miles=miles,costs=costs,net=net,per_mile=per_mile,per_hour=per_hour,score=score,eligible=all(rules.values()),reasons=[k for k,v in rules.items() if not v],fuel=fuel,wear=wear,vehicle_cost=vehicle_cost,tolls=o["tolls"],minutes=minutes,return_mi=o["return_mi"],break_even=costs)
+    target=max(p["min_pay"],costs+max(p["min_net_mile"]*miles,p["min_net_hour"]*minutes/60,.01))
+    recommended=float(Decimal(str(target)).quantize(Decimal(".01"),rounding=ROUND_CEILING))
+    return dict(version=3,recommended_pay=recommended,distance_ok=rules["pickup"] and rules["distance"] and rules["vehicle"],miles=round(miles,2),costs=costs,net=net,per_mile=per_mile,per_hour=per_hour,score=score,eligible=all(rules.values()),reasons=[k for k,v in rules.items() if not v],fuel=fuel,wear=wear,vehicle_cost=vehicle_cost,tolls=o["tolls"],minutes=minutes,return_mi=o["return_mi"],break_even=costs)
 
 def utc(ts): return datetime.fromtimestamp(ts,timezone.utc).isoformat()
 class Store:
@@ -62,10 +65,11 @@ class Store:
         self.path=path; self.lock=threading.RLock()
         with self.db() as db:
             db.executescript('''
+            CREATE TABLE IF NOT EXISTS manual_estimates (id INTEGER PRIMARY KEY, created REAL NOT NULL, vehicle TEXT NOT NULL, inputs TEXT NOT NULL, metrics TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS offers (id INTEGER PRIMARY KEY,created REAL NOT NULL,expires REAL NOT NULL,vehicle TEXT NOT NULL,origin TEXT,destination TEXT,pickup REAL,loaded REAL,return_mi REAL,pay REAL,tolls REAL,minutes REAL,status TEXT NOT NULL DEFAULT 'open',accepted_at REAL,completed_at REAL,accepted_metrics TEXT,method TEXT);
             ''')
-            for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False,speed=1).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
+            for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False,speed=1,goals={v:150 for v in VEHICLES}).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
             cols={r["name"] for r in db.execute("PRAGMA table_info(offers)")}
             if "due_at" not in cols: db.execute("ALTER TABLE offers ADD COLUMN due_at REAL")
             # Legacy captures already accepted retain their original completion rules.
@@ -88,12 +92,16 @@ class Store:
     def update(self,data):
         with self.lock,self.db() as db:
             c=self.config(db)
-            if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto","speed"}: raise ValueError("Invalid settings")
+            if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto","speed","goal"}: raise ValueError("Invalid settings")
             vehicle=data.get("vehicle",c["vehicle"])
             if vehicle not in VEHICLES: raise ValueError("Invalid vehicle")
             if "speed" in data:
                 if type(data["speed"]) is not int or data["speed"] not in (1,10,60):raise ValueError("Invalid simulation speed")
                 self.put(db,"speed",data["speed"])
+            if "goal" in data:
+                goal=data["goal"]
+                if type(goal) not in (float,int) or not math.isfinite(goal) or not 0<=goal<=10000:raise ValueError("Invalid goal")
+                goals=c["goals"];goals[vehicle]=round(goal,2);self.put(db,"goals",goals)
             if "profile" in data:
                 profiles=c["profiles"];profiles[vehicle]=validate_profile(data["profile"]);self.put(db,"profiles",profiles)
             if "vehicle" in data:
@@ -105,6 +113,29 @@ class Store:
                     self.put(db,k,data[k])
             if not self.config(db)["running"]: self.put(db,"auto",False)
             return self.config(db)
+    def estimate(self, data, save=False):
+        data=dict(data);expected=data.pop("expected_vehicle",None) if save else None
+        if save and expected not in VEHICLES:raise ValueError("Invalid vehicle")
+        limits={"pickup":(0,500),"loaded":(.01,1000),"return_mi":(0,1000),"pay":(0,10000),"tolls":(0,1000),"minutes":(0,1440)}
+        extra={"mpg","fuel_price","wear_mile","cost_mile","cost_mode"}
+        if set(data)-extra != set(limits):raise ValueError("Invalid estimate")
+        for k,(lo,hi) in limits.items():
+            if type(data[k]) not in (int,float) or not math.isfinite(data[k]) or not lo<=data[k]<=hi:raise ValueError("Invalid "+k)
+        with self.lock,self.db() as db:
+            c=self.config(db);v=c["vehicle"]
+            if save and expected!=v:raise ValueError("Vehicle changed; calculate again")
+            profile=validate_profile({**c["profiles"][v],**{k:data[k] for k in extra if k in data}})
+            m=evaluate({**data,"vehicle":v},profile,v)
+            m["vehicle"]=v
+            m["cost_mode"]=profile["cost_mode"]
+            m["gross_per_mile"]=round(data["pay"]/m["miles"],2)
+            if save:
+                db.execute("INSERT INTO manual_estimates(created,vehicle,inputs,metrics) VALUES (?,?,?,?)",(time.time(),v,json.dumps(data),json.dumps(m)))
+            return m
+    def manual_history(self):
+        with self.lock,self.db() as db:
+            v=self.config(db)["vehicle"]
+            return [{"created":r["created"],"vehicle":r["vehicle"],"inputs":json.loads(r["inputs"]),"metrics":json.loads(r["metrics"])} for r in db.execute("SELECT * FROM manual_estimates WHERE vehicle=? ORDER BY id DESC LIMIT 100",(v,))]
     def expire(self,db,now):
         db.execute("UPDATE offers SET status='expired' WHERE status='open' AND expires<=?",(now,))
         # Accepted demo timing is fixed at acceptance; no retroactive changes.
