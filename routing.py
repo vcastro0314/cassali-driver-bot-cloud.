@@ -59,13 +59,19 @@ def request_route(data,token,client=None):
         minutes=math.ceil(sum(valid_number(l["duration"]) for l in legs)/60)
         if not data["return"]:miles.append(0)
         if not (miles[0]<=500 and .01<=miles[1]<=1000 and miles[2]<=1000 and minutes<=1440):raise RouteError("route_out_of_range")
+        # Traffic comparison is optional: never fabricate a baseline.
+        typical=route.get("duration_typical")
+        if type(typical) not in (int,float) or not math.isfinite(typical) or typical<=0:
+            typical=None
+        typical_minutes=math.ceil(typical/60) if typical is not None else None
+        segments=[math.ceil(valid_number(l["duration"])/60) for l in legs]
         geometry=route.get("geometry",{}).get("coordinates",[])
         if not isinstance(geometry,list) or len(geometry)<2:raise RouteError("route_unavailable")
         # Bound response size; route overview is illustrative, not navigation.
         stride=max(1,math.ceil(len(geometry)/800))
         line=[coordinate(x[:2]) for x in geometry[::stride]]
         if geometry[-1]!=geometry[::stride][-1]:line.append(coordinate(geometry[-1][:2]))
-        return {"provider":"Mapbox","matches":names,"pickup":miles[0],"loaded":miles[1],"return_mi":miles[2],"driving_minutes":minutes,"line":line,"points":coords}
+        return {"provider":"Mapbox","matches":names,"pickup":miles[0],"loaded":miles[1],"return_mi":miles[2],"driving_minutes":minutes,"typical_minutes":typical_minutes,"traffic_delta_minutes":minutes-typical_minutes if typical_minutes is not None else None,"segment_minutes":segments,"line":line,"points":coords}
     except (KeyError,TypeError,IndexError,AttributeError):raise RouteError("route_unavailable") from None
     finally:
         if own:client.close()

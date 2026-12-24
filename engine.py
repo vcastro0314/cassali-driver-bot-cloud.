@@ -69,7 +69,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS offers (id INTEGER PRIMARY KEY,created REAL NOT NULL,expires REAL NOT NULL,vehicle TEXT NOT NULL,origin TEXT,destination TEXT,pickup REAL,loaded REAL,return_mi REAL,pay REAL,tolls REAL,minutes REAL,status TEXT NOT NULL DEFAULT 'open',accepted_at REAL,completed_at REAL,accepted_metrics TEXT,method TEXT);
             ''')
-            for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False,speed=1,goals={v:150 for v in VEHICLES}).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
+            for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False,speed=1,goals={v:150 for v in VEHICLES},weekly_goals={v:750 for v in VEHICLES}).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
             cols={r["name"] for r in db.execute("PRAGMA table_info(offers)")}
             if "due_at" not in cols: db.execute("ALTER TABLE offers ADD COLUMN due_at REAL")
             if "sim_speed" not in cols: db.execute("ALTER TABLE offers ADD COLUMN sim_speed REAL")
@@ -100,7 +100,7 @@ class Store:
     def update(self,data,now=None):
         with self.lock,self.db() as db:
             c=self.config(db)
-            if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto","speed","goal"}: raise ValueError("Invalid settings")
+            if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto","speed","goal","weekly_goal"}: raise ValueError("Invalid settings")
             vehicle=data.get("vehicle",c["vehicle"])
             if vehicle not in VEHICLES: raise ValueError("Invalid vehicle")
             if "speed" in data:
@@ -116,6 +116,10 @@ class Store:
                 goal=data["goal"]
                 if type(goal) not in (float,int) or not math.isfinite(goal) or not 0<=goal<=10000:raise ValueError("Invalid goal")
                 goals=c["goals"];goals[vehicle]=round(goal,2);self.put(db,"goals",goals)
+            if "weekly_goal" in data:
+                goal=data["weekly_goal"]
+                if type(goal) not in (float,int) or not math.isfinite(goal) or not 0<=goal<=70000:raise ValueError("Invalid weekly goal")
+                goals=c["weekly_goals"];goals[vehicle]=round(goal,2);self.put(db,"weekly_goals",goals)
             if "profile" in data:
                 profiles=c["profiles"];profiles[vehicle]=validate_profile(data["profile"]);self.put(db,"profiles",profiles)
             if "vehicle" in data:
@@ -214,6 +218,19 @@ class Store:
                 for bucket in series: bucket["net"]=round(bucket["net"],2)
                 periods[label]={"net":round(sum(m["net"] for m in current),2),"completed":len(current),"legacy":len(metrics)-len(current),"series":series}
 
+            # Observed simulation history only. No GPS, addresses or manual estimates.
+            zones={}
+            for r in db.execute("SELECT origin,destination,accepted_metrics FROM offers WHERE vehicle=? AND status='completed' AND completed_at>? AND completed_at<=?",(v,now-2592000,now)):
+                m=json.loads(r["accepted_metrics"] or "{}")
+                if m.get("version")!=3:continue
+                zone=zones.setdefault(r["origin"],dict(origin=r["origin"],completed=0,net=0.0,miles=0.0,minutes=0.0))
+                zone["completed"]+=1;zone["net"]+=m["net"];zone["miles"]+=m["miles"];zone["minutes"]+=m["minutes"]
+            def aggregate(items):
+                n=sum(x["completed"] for x in items);net=sum(x["net"] for x in items);miles=sum(x["miles"] for x in items);mins=sum(x["minutes"] for x in items)
+                return dict(completed=n,net=round(net,2),avg_net=round(net/n,2) if n else None,net_mile=round(net/miles,2) if miles else None,net_hour=round(net*60/mins,2) if mins else None)
+            analytics=aggregate(list(zones.values()))
+            analytics["zones"]=sorted([dict(origin=z["origin"],**aggregate([z])) for z in zones.values()],key=lambda z:(-z["completed"],z["origin"]))
+            analytics["basis"]="completed_simulations_30d_v3"
             active_row=db.execute("SELECT * FROM offers WHERE status='accepted' LIMIT 1").fetchone()
             delivery=None
             if active_row:
@@ -224,7 +241,7 @@ class Store:
                 progress=max(0,min(100,100*(1-rem/total))) if rem is not None else max(0,min(100,100*(1-wall/max(1,a["due_at"]-a["accepted_at"]))))
                 delivery=dict(id=a["id"],vehicle=a["vehicle"],origin=a["origin"],destination=a["destination"],pay=a["pay"],metrics=m,due_at=a["due_at"],speed=a["sim_speed"],remaining=wall,sim_remaining=rem,total_sim_seconds=total,progress=progress)
 
-            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods),now=now,mode="simulation_only")
+            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
     def export(self):
         with self.lock,self.db() as db:
             out=io.StringIO();w=csv.writer(out)
