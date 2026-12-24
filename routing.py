@@ -75,3 +75,39 @@ def request_route(data,token,client=None):
     except (KeyError,TypeError,IndexError,AttributeError):raise RouteError("route_unavailable") from None
     finally:
         if own:client.close()
+
+def street_map(data,token,client=None):
+    """Explicit Mapbox Static Images request, no location persisted."""
+    if not token:raise RouteError("not_configured")
+    if set(data) not in ({"center","zoom","consent"},{"center","zoom","consent","line"}) or data["consent"] is not True:raise RouteError("invalid_map")
+    lon,lat=coordinate(data["center"])
+    z=data["zoom"]
+    if not -85<=lat<=85 or type(z) is not int or not 3<=z<=17:raise RouteError("invalid_map")
+    for name in ("httpx","httpcore"):logging.getLogger(name).setLevel(logging.WARNING)
+    own=client is None
+    if own:client=httpx.Client(timeout=8,follow_redirects=False)
+    try:
+        overlay=f"pin-s+1478c8({lon},{lat})"
+        if "line" in data:
+            from urllib.parse import quote
+            line=data["line"]
+            if not isinstance(line,list) or not 2<=len(line)<=120:raise RouteError("invalid_map")
+            pts=[coordinate(x) for x in line]
+            def encode(n):
+                n=~(n<<1) if n<0 else n<<1
+                out=""
+                while n>=32:out+=chr((32|(n&31))+63);n>>=5
+                return out+chr(n+63)
+            lastlat=lastlon=0;encoded=""
+            for x,y in pts:
+                ilat,ilon=round(y*100000),round(x*100000)
+                encoded+=encode(ilat-lastlat)+encode(ilon-lastlon);lastlat,lastlon=ilat,ilon
+            overlay="path-5+1478c8-0.9("+quote(encoded,safe="")+")"
+        path=f"/styles/v1/mapbox/streets-v12/static/{overlay}/{lon},{lat},{z}/640x400"
+        r=client.get(HOST+path,params={"access_token":token})
+        if r.status_code==429:raise RouteError("route_rate_limit")
+        if r.status_code!=200 or r.headers.get("content-type","").split(";")[0] not in ("image/png","image/jpeg") or not 0<len(r.content)<3000000:raise RouteError("route_unavailable")
+        return r.content,r.headers["content-type"].split(";")[0]
+    except httpx.HTTPError:raise RouteError("route_unavailable") from None
+    finally:
+        if own:client.close()

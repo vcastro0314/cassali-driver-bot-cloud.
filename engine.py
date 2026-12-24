@@ -1,5 +1,5 @@
 """Cassali Dispatch Intelligence. Self-contained simulation; no external HTTP clients."""
-import itertools, base64, csv, hashlib, hmac, io, json, math, random, sqlite3, threading, time
+import itertools, base64, csv, hashlib, hmac, io, json, math, random, sqlite3, threading, time, secrets
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from http.cookies import SimpleCookie
@@ -84,6 +84,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS fleet_units (id INTEGER PRIMARY KEY, label TEXT NOT NULL, profile TEXT NOT NULL, driver_id INTEGER, odometer REAL NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_expenses (id INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL, category TEXT NOT NULL, amount REAL NOT NULL, odometer REAL, note TEXT NOT NULL, created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS dispatch_plans (id INTEGER PRIMARY KEY, created REAL NOT NULL, profile TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS plan_drafts (token TEXT PRIMARY KEY, created REAL NOT NULL, profile TEXT NOT NULL, payload TEXT NOT NULL, saved_id INTEGER);
+            CREATE TABLE IF NOT EXISTS plan_assignments (plan_id INTEGER PRIMARY KEY, unit_id INTEGER, driver_id INTEGER, status TEXT NOT NULL DEFAULT 'planned');
+            CREATE TABLE IF NOT EXISTS maintenance_items (id INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL, kind TEXT NOT NULL, due_miles REAL, due_date TEXT, done INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS manual_estimates (id INTEGER PRIMARY KEY, created REAL NOT NULL, vehicle TEXT NOT NULL, inputs TEXT NOT NULL, metrics TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS offers (id INTEGER PRIMARY KEY,created REAL NOT NULL,expires REAL NOT NULL,vehicle TEXT NOT NULL,origin TEXT,destination TEXT,pickup REAL,loaded REAL,return_mi REAL,pay REAL,tolls REAL,minutes REAL,status TEXT NOT NULL DEFAULT 'open',accepted_at REAL,completed_at REAL,accepted_metrics TEXT,method TEXT);
@@ -331,12 +334,24 @@ class Store:
         units=[dict(r) for r in db.execute("SELECT * FROM fleet_units ORDER BY id")]
         expenses=[dict(r) for r in db.execute("SELECT * FROM fleet_expenses ORDER BY id DESC LIMIT 100")]
         totals=[dict(r) for r in db.execute("SELECT category,ROUND(SUM(amount),2) amount,COUNT(*) count FROM fleet_expenses GROUP BY category")]
-        return dict(drivers=drivers,units=units,expenses=expenses,totals=totals)
+        maintenance=[dict(r) for r in db.execute("SELECT m.*,u.label,u.odometer FROM maintenance_items m JOIN fleet_units u ON u.id=m.unit_id ORDER BY m.done,m.id DESC")]
+        for m in maintenance:
+            m["due"]=not m["done"] and ((m["due_miles"] is not None and m["odometer"]>=m["due_miles"]) or (m["due_date"] is not None and m["due_date"]<=datetime.now(timezone.utc).date().isoformat()))
+        stats={"drivers":{},"units":{}}
+        for row in db.execute("SELECT a.driver_id,a.unit_id,a.status,p.payload FROM plan_assignments a JOIN dispatch_plans p ON p.id=a.plan_id WHERE a.status!='cancelled'"):
+            m=json.loads(row["payload"])
+            for group,key in (("drivers","driver_id"),("units","unit_id")):
+                if row[key] is None:continue
+                item=stats[group].setdefault(str(row[key]),dict(plans=0,gross=0,costs=0,net=0,miles=0,done=0))
+                item["plans"]+=1;item["done"]+=row["status"]=="done"
+                for field in ("gross","costs","net","miles"):item[field]=round(item[field]+m[field],2)
+        unit_expenses={str(r["unit_id"]):r["total"] for r in db.execute("SELECT unit_id,ROUND(SUM(amount),2) total FROM fleet_expenses GROUP BY unit_id")}
+        return dict(drivers=drivers,units=units,expenses=expenses,totals=totals,maintenance=maintenance,plan_stats=stats,unit_expenses=unit_expenses)
     def fleet_action(self,kind,d,now=None):
         now=time.time() if now is None else now
         with self.lock,self.db() as db:
             if kind=="driver-save":
-                if set(d)!={"id","alias","status"} or d["status"] not in ("available","off"):raise ValueError("Invalid driver")
+                if set(d)!={"id","alias","status"} or d["status"] not in ("available","off","busy","resting"):raise ValueError("Invalid driver")
                 alias=self.label(d["alias"]);status=d["status"]
                 if d["id"] is None:
                     if db.execute("SELECT COUNT(*) FROM fleet_drivers").fetchone()[0]>=100:raise ValueError("Driver limit")
@@ -368,9 +383,71 @@ class Store:
                 if odo is not None and odo<unit["odometer"]:raise ValueError("Odometer decreased")
                 db.execute("INSERT INTO fleet_expenses(unit_id,category,amount,odometer,note,created) VALUES (?,?,?,?,?,?)",(i,d["category"],amount,odo,note,now))
                 if odo is not None:db.execute("UPDATE fleet_units SET odometer=? WHERE id=?",(odo,i))
+            elif kind=="maintenance-add":
+                if set(d)!={"unit_id","kind","due_miles","due_date"} or d["kind"] not in ("oil","brakes","tires","insurance","inspection","other"):raise ValueError("Invalid maintenance")
+                i=self.ident(d["unit_id"])
+                if not db.execute("SELECT 1 FROM fleet_units WHERE id=?",(i,)).fetchone():raise ValueError("Vehicle not found")
+                miles=None if d["due_miles"] is None else self.number(d["due_miles"],0,2000000)
+                date=d["due_date"]
+                if date is not None:
+                    if not isinstance(date,str) or len(date)!=10 or datetime.strptime(date,"%Y-%m-%d").date().isoformat()!=date:raise ValueError("Invalid date")
+                if miles is None and date is None:raise ValueError("Enter due mileage or date")
+                db.execute("INSERT INTO maintenance_items(unit_id,kind,due_miles,due_date,created) VALUES (?,?,?,?,?)",(i,d["kind"],miles,date,now))
+            elif kind=="maintenance-done":
+                if set(d)!={"id"} or db.execute("UPDATE maintenance_items SET done=1 WHERE id=? AND done=0",(self.ident(d["id"]),)).rowcount!=1:raise ValueError("Maintenance not found")
+            elif kind=="plan-assign":
+                if set(d)!={"id","unit_id","driver_id","status"} or d["status"] not in ("planned","assigned","done","cancelled"):raise ValueError("Invalid assignment")
+                i=self.ident(d["id"]);p=db.execute("SELECT * FROM dispatch_plans WHERE id=?",(i,)).fetchone()
+                if not p:raise ValueError("Plan not found")
+                unit=d["unit_id"];driver=d["driver_id"]
+                if unit is not None:
+                    u=db.execute("SELECT * FROM fleet_units WHERE id=?",(self.ident(unit),)).fetchone()
+                    if not u or u["profile"]!=p["profile"]:raise ValueError("Vehicle profile mismatch")
+                if driver is not None:
+                    dr=db.execute("SELECT * FROM fleet_drivers WHERE id=?",(self.ident(driver),)).fetchone()
+                    if not dr:raise ValueError("Driver not found")
+                if d["status"]=="assigned":
+                    if unit is None or driver is None or u["driver_id"]!=driver or u["status"]!="available" or dr["status"]!="available":raise ValueError("Choose available vehicle and its assigned driver")
+                    if db.execute("SELECT 1 FROM plan_assignments WHERE plan_id!=? AND status='assigned' AND (unit_id=? OR driver_id=?)",(i,unit,driver)).fetchone():raise ValueError("Driver or vehicle already has an assigned plan")
+                db.execute("INSERT INTO plan_assignments VALUES (?,?,?,?) ON CONFLICT(plan_id) DO UPDATE SET unit_id=excluded.unit_id,driver_id=excluded.driver_id,status=excluded.status",(i,unit,driver,d["status"]))
             else:raise ValueError("Invalid action")
     def plans_snapshot(self,db):
-        return [dict(id=r["id"],created=r["created"],profile=r["profile"],**json.loads(r["payload"])) for r in db.execute("SELECT * FROM dispatch_plans ORDER BY id DESC LIMIT 50")]
+        return [dict(id=r["id"],created=r["created"],profile=r["profile"],**json.loads(r["payload"]),assignment={"unit_id":r["unit_id"],"driver_id":r["driver_id"],"status":r["status"] or "planned"}) for r in db.execute("SELECT p.*,a.unit_id,a.driver_id,a.status FROM dispatch_plans p LEFT JOIN plan_assignments a ON p.id=a.plan_id ORDER BY p.id DESC LIMIT 100")]
+    def preview_draft(self,d,now=None):
+        now=time.time() if now is None else now
+        with self.lock:
+            result=self.dispatch_plan(d,False,now)
+            with self.db() as db:
+                v=self.config(db)["vehicle"]
+                token=secrets.token_urlsafe(24)
+                db.execute("DELETE FROM plan_drafts WHERE created<? AND saved_id IS NULL",(now-86400,))
+                db.execute("INSERT INTO plan_drafts(token,created,profile,payload) VALUES (?,?,?,?)",(token,now,v,json.dumps(result)))
+            return {**result,"draft_token":token}
+    def save_draft(self,d,now=None):
+        now=time.time() if now is None else now
+        if set(d)!={"draft_token"} or not isinstance(d["draft_token"],str) or len(d["draft_token"])!=32:raise ValueError("Invalid plan draft")
+        with self.lock,self.db() as db:
+            r=db.execute("SELECT * FROM plan_drafts WHERE token=?",(d["draft_token"],)).fetchone()
+            if not r:raise ValueError("Preview unavailable; recalculate")
+            result=json.loads(r["payload"])
+            if r["saved_id"] is not None:return {**result,"id":r["saved_id"]}
+            if now-r["created"]>86400:raise ValueError("Preview expired; recalculate")
+            i=db.execute("INSERT INTO dispatch_plans(created,profile,payload) VALUES (?,?,?)",(now,r["profile"],r["payload"])).lastrowid
+            db.execute("UPDATE plan_drafts SET saved_id=? WHERE token=?",(i,d["draft_token"]))
+            return {**result,"id":i}
+    def fleet_report(self):
+        with self.lock,self.db() as db:
+            rows=[]
+            for r in db.execute("SELECT a.*,p.payload,p.created,u.label,d.alias FROM plan_assignments a JOIN dispatch_plans p ON p.id=a.plan_id LEFT JOIN fleet_units u ON u.id=a.unit_id LEFT JOIN fleet_drivers d ON d.id=a.driver_id ORDER BY a.plan_id"):
+                m=json.loads(r["payload"])
+                rows.append(dict(plan_id=r["plan_id"],created=r["created"],unit_id=r["unit_id"],driver_id=r["driver_id"],vehicle=r["label"],driver=r["alias"],status=r["status"],gross=m["gross"],costs=m["costs"],net=m["net"],miles=m["miles"]))
+            return rows
+    def fleet_report_csv(self):
+        out=io.StringIO();w=csv.writer(out);keys=["plan_id","created","unit_id","driver_id","vehicle","driver","status","gross","costs","net","miles"]
+        w.writerow(["mode",*keys])
+        for r in self.fleet_report():
+            w.writerow(["PLAN_ESTIMATE",*[("'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x) for x in (r[k] for k in keys)]])
+        return out.getvalue()
     def dispatch_plan(self,d,save=False,now=None):
         now=time.time() if now is None else now
         if set(d)!={"ids","optimize","connector_miles","target_net_mile","target_net_hour"} or type(d["optimize"]) is not bool:raise ValueError("Invalid plan")
