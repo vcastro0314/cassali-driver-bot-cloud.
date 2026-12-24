@@ -72,6 +72,14 @@ class Store:
             for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False,speed=1,goals={v:150 for v in VEHICLES}).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
             cols={r["name"] for r in db.execute("PRAGMA table_info(offers)")}
             if "due_at" not in cols: db.execute("ALTER TABLE offers ADD COLUMN due_at REAL")
+            if "sim_speed" not in cols: db.execute("ALTER TABLE offers ADD COLUMN sim_speed REAL")
+            # Recover the actual original rate from the V1.4 deadline, not the current setting.
+            for r in db.execute("SELECT * FROM offers WHERE status='accepted' AND sim_speed IS NULL AND due_at IS NOT NULL"):
+                m=json.loads(r["accepted_metrics"] or "{}")
+                duration=float(m.get("minutes",0))*60
+                wall=r["due_at"]-r["accepted_at"]
+                rate=duration/wall if duration>0 and wall>0 else None
+                db.execute("UPDATE offers SET sim_speed=? WHERE id=?",(rate,r["id"]))
             # Legacy captures already accepted retain their original completion rules.
             db.execute("UPDATE offers SET due_at=accepted_at+20 WHERE status='accepted' AND due_at IS NULL")
             profiles=self.config(db)["profiles"]
@@ -89,14 +97,20 @@ class Store:
         finally: c.close()
     def config(self,db): return {r["key"]:json.loads(r["value"]) for r in db.execute("SELECT * FROM settings")}
     def put(self,db,k,v): db.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
-    def update(self,data):
+    def update(self,data,now=None):
         with self.lock,self.db() as db:
             c=self.config(db)
             if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto","speed","goal"}: raise ValueError("Invalid settings")
             vehicle=data.get("vehicle",c["vehicle"])
             if vehicle not in VEHICLES: raise ValueError("Invalid vehicle")
             if "speed" in data:
-                if type(data["speed"]) is not int or data["speed"] not in (1,10,60):raise ValueError("Invalid simulation speed")
+                if type(data["speed"]) is not int or data["speed"] not in (1,10,60,120):raise ValueError("Invalid simulation speed")
+                # Convert remaining simulated seconds to the new wall-clock rate.
+                at=time.time() if now is None else now
+                self.expire(db,at)
+                for r in db.execute("SELECT id,due_at,sim_speed FROM offers WHERE status='accepted' AND sim_speed IS NOT NULL"):
+                    remaining=max(0,(r["due_at"]-at)*r["sim_speed"])
+                    db.execute("UPDATE offers SET due_at=?,sim_speed=? WHERE id=?",(at+remaining/data["speed"],data["speed"],r["id"]))
                 self.put(db,"speed",data["speed"])
             if "goal" in data:
                 goal=data["goal"]
@@ -138,7 +152,7 @@ class Store:
             return [{"created":r["created"],"vehicle":r["vehicle"],"inputs":json.loads(r["inputs"]),"metrics":json.loads(r["metrics"])} for r in db.execute("SELECT * FROM manual_estimates WHERE vehicle=? ORDER BY id DESC LIMIT 100",(v,))]
     def expire(self,db,now):
         db.execute("UPDATE offers SET status='expired' WHERE status='open' AND expires<=?",(now,))
-        # Accepted demo timing is fixed at acceptance; no retroactive changes.
+        # Completion is atomic and credited once, at the persisted deadline.
         db.execute("UPDATE offers SET status='completed',completed_at=due_at WHERE status='accepted' AND due_at<=?",(now,))
     def add(self,db,now,sample=None):
         s=sample or random.choice(SAMPLES)
@@ -153,7 +167,7 @@ class Store:
         if not o or o["status"]!="open": raise ValueError("Offer no longer available")
         result=evaluate(o,c["profiles"][c["vehicle"]],c["vehicle"])
         if not result["eligible"]: raise ValueError("Offer does not meet your filters")
-        db.execute("UPDATE offers SET status='accepted',accepted_at=?,method=?,accepted_metrics=?,due_at=? WHERE id=? AND status='open'",(now,method,json.dumps(result),now+result["minutes"]*60/c["speed"],id))
+        db.execute("UPDATE offers SET status='accepted',accepted_at=?,method=?,accepted_metrics=?,due_at=?,sim_speed=? WHERE id=? AND status='open'",(now,method,json.dumps(result),now+result["minutes"]*60/c["speed"],c["speed"],id))
         return result
     def manual(self,id,now=None):
         with self.lock,self.db() as db:return self.accept(db,id,"manual",time.time() if now is None else now)
@@ -186,13 +200,31 @@ class Store:
             count=db.execute("SELECT COUNT(*) FROM offers WHERE vehicle=?",(v,)).fetchone()[0]
             active=db.execute("SELECT COUNT(*) FROM offers WHERE status='accepted'").fetchone()[0]
             periods={}
-            for label,seconds in (("day",86400),("week",604800)):
-                rows=db.execute("SELECT accepted_metrics FROM offers WHERE vehicle=? AND status='completed' AND completed_at>? AND completed_at<=?",(v,now-seconds,now))
-                metrics=[json.loads(r[0]) for r in rows if r[0]]
+            for label,seconds,buckets in (("day",86400,6),("week",604800,7),("month",2592000,30)):
+                rows=db.execute("SELECT accepted_metrics,completed_at FROM offers WHERE vehicle=? AND status='completed' AND completed_at>? AND completed_at<=?",(v,now-seconds,now))
+                entries=[(json.loads(r[0]),r[1]) for r in rows if r[0]]
+                metrics=[m for m,_ in entries]
                 current=[m for m in metrics if m.get("version")==3]
-                periods[label]={"net":round(sum(m["net"] for m in current),2),"completed":len(current),"legacy":len(metrics)-len(current)}
-            active_due=db.execute("SELECT due_at FROM offers WHERE status='accepted' LIMIT 1").fetchone()
-            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_due[0] if active_due else None,periods=periods),now=now,mode="simulation_only")
+                step=seconds/buckets
+                series=[dict(start=now-seconds+i*step,end=now-seconds+(i+1)*step,net=0,completed=0) for i in range(buckets)]
+                for m,ts in entries:
+                    if m.get("version")!=3: continue
+                    bucket=series[min(buckets-1,max(0,int((ts-(now-seconds))/step)))]
+                    bucket["net"]+=m["net"];bucket["completed"]+=1
+                for bucket in series: bucket["net"]=round(bucket["net"],2)
+                periods[label]={"net":round(sum(m["net"] for m in current),2),"completed":len(current),"legacy":len(metrics)-len(current),"series":series}
+
+            active_row=db.execute("SELECT * FROM offers WHERE status='accepted' LIMIT 1").fetchone()
+            delivery=None
+            if active_row:
+                a=dict(active_row);m=json.loads(a["accepted_metrics"])
+                wall=max(0,a["due_at"]-now)
+                total=float(m.get("minutes",0))*60
+                rem=min(total,wall*a["sim_speed"]) if a["sim_speed"] and total else None
+                progress=max(0,min(100,100*(1-rem/total))) if rem is not None else max(0,min(100,100*(1-wall/max(1,a["due_at"]-a["accepted_at"]))))
+                delivery=dict(id=a["id"],vehicle=a["vehicle"],origin=a["origin"],destination=a["destination"],pay=a["pay"],metrics=m,due_at=a["due_at"],speed=a["sim_speed"],remaining=wall,sim_remaining=rem,total_sim_seconds=total,progress=progress)
+
+            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods),now=now,mode="simulation_only")
     def export(self):
         with self.lock,self.db() as db:
             out=io.StringIO();w=csv.writer(out)
