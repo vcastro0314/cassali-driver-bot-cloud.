@@ -25,24 +25,37 @@ SAMPLES = [
     ("Kearny","Westfield",19,17,7,72,3,58,"car"),
     ("Newark","Morristown",5,22,6,112,2,50,"suv"),
 ]
-RANGES = dict(min_pay=(0,10000),min_net_mile=(0,100),min_net_hour=(0,1000),max_pickup=(1,500),max_miles=(1,1000),cost_mile=(0,20))
+# New profiles itemize vehicle costs; legacy profiles retain their original combined rate.
+for v,mpg,wear in (("car",28,.275),("suv",20,.345),("van",14,.42)):
+    DEFAULTS[v].update(cost_mode=1,mpg=mpg,fuel_price=3.5,wear_mile=wear,avg_speed=35,service_minutes=15)
+EXTRA = ("cost_mode","mpg","fuel_price","wear_mile","avg_speed","service_minutes")
+RANGES = dict(cost_mode=(0,1),mpg=(1,100),fuel_price=(0,25),wear_mile=(0,20),avg_speed=(5,70),service_minutes=(0,180),min_pay=(0,10000),min_net_mile=(0,100),min_net_hour=(0,1000),max_pickup=(1,500),max_miles=(1,1000),cost_mile=(0,20))
 def validate_profile(p):
     if not isinstance(p,dict) or set(p)!=set(RANGES): raise ValueError("Invalid profile")
     result={}
     for k,(lo,hi) in RANGES.items():
         v=p[k]
         if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not lo<=v<=hi: raise ValueError("Invalid "+k)
-        result[k]=round(v,2)
+        if k=="cost_mode" and v not in (0,1): raise ValueError("Invalid cost mode")
+        result[k]=round(v,3)
     return result
 def evaluate(o,p,vehicle):
     miles=o["pickup"]+o["loaded"]+o["return_mi"]
-    costs=round(miles*p["cost_mile"]+o["tolls"],2)
+    itemized=p.get("cost_mode",0)==1
+    fuel=round(miles*p["fuel_price"]/p["mpg"],2) if itemized else None
+    wear=round(miles*p["wear_mile"],2) if itemized else None
+    vehicle_cost=round(fuel+wear,2) if itemized else round(miles*p["cost_mile"],2)
+    costs=round(vehicle_cost+o["tolls"],2)
     net=round(o["pay"]-costs,2)
-    per_mile=round(net/miles,2); per_hour=round(net*60/o["minutes"],2)
-    # Conservative exact-vehicle match: no assumptions about payload compatibility.
-    rules={"vehicle":o["vehicle"]==vehicle,"pay":o["pay"]>=p["min_pay"],"pickup":o["pickup"]<=p["max_pickup"],"distance":miles<=p["max_miles"],"mile":net/miles>=p["min_net_mile"],"hour":net*60/o["minutes"]>=p["min_net_hour"],"positive":net>0}
-    score=round(100*sum((rules["vehicle"]*.20,rules["pay"]*.10,rules["pickup"]*.10,rules["distance"]*.05,rules["mile"]*.25,rules["hour"]*.25,rules["positive"]*.05)))
-    return dict(miles=miles,costs=costs,net=net,per_mile=per_mile,per_hour=per_hour,score=score,eligible=all(rules.values()),reasons=[k for k,v in rules.items() if not v])
+    minutes=max(o["minutes"],math.ceil(miles/p.get("avg_speed",35)*60+p.get("service_minutes",15)))
+    per_mile=round(net/miles,2); per_hour=round(net*60/minutes,2)
+    rules={"vehicle":o["vehicle"]==vehicle,"pay":o["pay"]>=p["min_pay"],"pickup":o["pickup"]<=p["max_pickup"],"distance":miles<=p["max_miles"],"mile":net/miles>=p["min_net_mile"],"hour":net*60/minutes>=p["min_net_hour"],"positive":net>0}
+    def ratio(value,target):
+        return max(0,min(1,value/target)) if target>0 else float(value>=0)
+    # Transparent weighted score; all hard filters must pass regardless of score.
+    score=round(100*(.20*rules["vehicle"]+.10*ratio(o["pay"],p["min_pay"])+.10*min(1,p["max_pickup"]/max(o["pickup"],.01))+.05*min(1,p["max_miles"]/miles)+.25*ratio(net/miles,p["min_net_mile"]*1.25)+.25*ratio(net*60/minutes,p["min_net_hour"]*1.25)+.05*rules["positive"]))
+    return dict(version=3,miles=miles,costs=costs,net=net,per_mile=per_mile,per_hour=per_hour,score=score,eligible=all(rules.values()),reasons=[k for k,v in rules.items() if not v],fuel=fuel,wear=wear,vehicle_cost=vehicle_cost,tolls=o["tolls"],minutes=minutes,return_mi=o["return_mi"],break_even=costs)
+
 def utc(ts): return datetime.fromtimestamp(ts,timezone.utc).isoformat()
 class Store:
     def __init__(self,path):
@@ -52,7 +65,16 @@ class Store:
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS offers (id INTEGER PRIMARY KEY,created REAL NOT NULL,expires REAL NOT NULL,vehicle TEXT NOT NULL,origin TEXT,destination TEXT,pickup REAL,loaded REAL,return_mi REAL,pay REAL,tolls REAL,minutes REAL,status TEXT NOT NULL DEFAULT 'open',accepted_at REAL,completed_at REAL,accepted_metrics TEXT,method TEXT);
             ''')
-            for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
+            for k,v in dict(profiles=DEFAULTS,vehicle="van",running=False,auto=False,speed=1).items(): db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
+            cols={r["name"] for r in db.execute("PRAGMA table_info(offers)")}
+            if "due_at" not in cols: db.execute("ALTER TABLE offers ADD COLUMN due_at REAL")
+            # Legacy captures already accepted retain their original completion rules.
+            db.execute("UPDATE offers SET due_at=accepted_at+20 WHERE status='accepted' AND due_at IS NULL")
+            profiles=self.config(db)["profiles"]
+            for v in VEHICLES:
+                if "cost_mode" not in profiles[v]:
+                    profiles[v]={**DEFAULTS[v],**profiles[v],"cost_mode":0}
+            self.put(db,"profiles",profiles)
             # Explicitly resume on restart; never start automatically.
             for k in ("running","auto"): db.execute("UPDATE settings SET value='false' WHERE key=?",(k,))
     @contextmanager
@@ -66,9 +88,12 @@ class Store:
     def update(self,data):
         with self.lock,self.db() as db:
             c=self.config(db)
-            if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto"}: raise ValueError("Invalid settings")
+            if not isinstance(data,dict) or not set(data)<= {"vehicle","profile","running","auto","speed"}: raise ValueError("Invalid settings")
             vehicle=data.get("vehicle",c["vehicle"])
             if vehicle not in VEHICLES: raise ValueError("Invalid vehicle")
+            if "speed" in data:
+                if type(data["speed"]) is not int or data["speed"] not in (1,10,60):raise ValueError("Invalid simulation speed")
+                self.put(db,"speed",data["speed"])
             if "profile" in data:
                 profiles=c["profiles"];profiles[vehicle]=validate_profile(data["profile"]);self.put(db,"profiles",profiles)
             if "vehicle" in data:
@@ -82,8 +107,8 @@ class Store:
             return self.config(db)
     def expire(self,db,now):
         db.execute("UPDATE offers SET status='expired' WHERE status='open' AND expires<=?",(now,))
-        # Compressed simulated timing: every accepted demo completes after 20 seconds.
-        db.execute("UPDATE offers SET status='completed',completed_at=? WHERE status='accepted' AND accepted_at<=?",(now,now-20))
+        # Accepted demo timing is fixed at acceptance; no retroactive changes.
+        db.execute("UPDATE offers SET status='completed',completed_at=due_at WHERE status='accepted' AND due_at<=?",(now,))
     def add(self,db,now,sample=None):
         s=sample or random.choice(SAMPLES)
         o,d,p,l,r,pay,t,m,v=s
@@ -97,7 +122,7 @@ class Store:
         if not o or o["status"]!="open": raise ValueError("Offer no longer available")
         result=evaluate(o,c["profiles"][c["vehicle"]],c["vehicle"])
         if not result["eligible"]: raise ValueError("Offer does not meet your filters")
-        db.execute("UPDATE offers SET status='accepted',accepted_at=?,method=?,accepted_metrics=? WHERE id=? AND status='open'",(now,method,json.dumps(result),id))
+        db.execute("UPDATE offers SET status='accepted',accepted_at=?,method=?,accepted_metrics=?,due_at=? WHERE id=? AND status='open'",(now,method,json.dumps(result),now+result["minutes"]*60/c["speed"],id))
         return result
     def manual(self,id,now=None):
         with self.lock,self.db() as db:return self.accept(db,id,"manual",time.time() if now is None else now)
@@ -114,8 +139,8 @@ class Store:
                 candidates=[]
                 for o in db.execute("SELECT * FROM offers WHERE status='open' AND expires>? AND vehicle=?",(now,c["vehicle"])):
                     e=evaluate(o,c["profiles"][c["vehicle"]],c["vehicle"])
-                    if e["eligible"]: candidates.append((e["per_hour"],e["net"],o["id"]))
-                if candidates: self.accept(db,max(candidates)[2],"auto_sim",now)
+                    if e["eligible"]: candidates.append((e["score"],e["per_hour"],e["net"],o["id"]))
+                if candidates: self.accept(db,max(candidates)[3],"auto_sim",now)
             return new
     def snapshot(self,now=None):
         now=time.time() if now is None else now
@@ -129,14 +154,21 @@ class Store:
             net=round(sum(json.loads(r["accepted_metrics"])["net"] for r in accepted if r["status"]=="completed"),2)
             count=db.execute("SELECT COUNT(*) FROM offers WHERE vehicle=?",(v,)).fetchone()[0]
             active=db.execute("SELECT COUNT(*) FROM offers WHERE status='accepted'").fetchone()[0]
-            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active),now=now,mode="simulation_only")
+            periods={}
+            for label,seconds in (("day",86400),("week",604800)):
+                rows=db.execute("SELECT accepted_metrics FROM offers WHERE vehicle=? AND status='completed' AND completed_at>? AND completed_at<=?",(v,now-seconds,now))
+                metrics=[json.loads(r[0]) for r in rows if r[0]]
+                current=[m for m in metrics if m.get("version")==3]
+                periods[label]={"net":round(sum(m["net"] for m in current),2),"completed":len(current),"legacy":len(metrics)-len(current)}
+            active_due=db.execute("SELECT due_at FROM offers WHERE status='accepted' LIMIT 1").fetchone()
+            return dict(config=c,offers=records,summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_due[0] if active_due else None,periods=periods),now=now,mode="simulation_only")
     def export(self):
         with self.lock,self.db() as db:
             out=io.StringIO();w=csv.writer(out)
-            w.writerow(["id","mode","created_utc","vehicle","origin","destination","payout","status","method","estimated_net","net_per_mile","net_per_hour"])
+            w.writerow(["id","mode","created_utc","vehicle","origin","destination","payout","status","method","estimated_net","net_per_mile","net_per_hour","model_version","return_miles","estimated_minutes","fuel","wear","tolls","due_utc"])
             for r in db.execute("SELECT * FROM offers ORDER BY id"):
                 m=json.loads(r["accepted_metrics"]) if r["accepted_metrics"] else {}
-                w.writerow([r["id"],"SIMULATION",utc(r["created"]),r["vehicle"],r["origin"],r["destination"],r["pay"],r["status"],r["method"] or "",m.get("net",""),m.get("per_mile",""),m.get("per_hour","")])
+                w.writerow([r["id"],"SIMULATION",utc(r["created"]),r["vehicle"],r["origin"],r["destination"],r["pay"],r["status"],r["method"] or "",m.get("net",""),m.get("per_mile",""),m.get("per_hour",""),m.get("version",2),r["return_mi"],m.get("minutes",r["minutes"]),m.get("fuel",""),m.get("wear",""),r["tolls"],utc(r["due_at"]) if r["due_at"] else ""])
             return out.getvalue()
 def totp(secret,step):
     key=base64.b32decode(secret.upper()+"="*((-len(secret))%8),casefold=True)
