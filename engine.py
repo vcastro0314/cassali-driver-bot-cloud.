@@ -80,6 +80,7 @@ class Store:
         self.path=path; self.lock=threading.RLock()
         with self.db() as db:
             db.executescript('''
+            CREATE TABLE IF NOT EXISTS fleet_changes (id INTEGER PRIMARY KEY, created REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_drivers (id INTEGER PRIMARY KEY, alias TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_units (id INTEGER PRIMARY KEY, label TEXT NOT NULL, profile TEXT NOT NULL, driver_id INTEGER, odometer REAL NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_expenses (id INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL, category TEXT NOT NULL, amount REAL NOT NULL, odometer REAL, note TEXT NOT NULL, created REAL NOT NULL);
@@ -294,7 +295,7 @@ class Store:
                     else:g["fuel"]+=m["fuel"];g["wear"]+=m["wear"]
                     g["tolls"]+=m.get("tolls",r["tolls"] or 0)
                 finance[period]={v:{k:round(n,2) for k,n in g.items()} for v,g in grouped.items()}
-            return dict(config=c,offers=records,board=board,finance=finance,fleet=self.fleet_snapshot(db),plans=self.plans_snapshot(db),summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
+            return dict(config=c,offers=records,board=board,finance=finance,command=self.command_snapshot(db,now),archived=[dict(id=r["id"],origin=r["origin"],destination=r["destination"],pay=r["pay"],expires=r["expires"],vehicle=r["vehicle"],status=r["status"]) for r in db.execute("SELECT id,origin,destination,pay,expires,vehicle,status FROM offers WHERE vehicle=? AND status='expired' ORDER BY expires DESC LIMIT 100",(v,))],fleet=self.fleet_snapshot(db),plans=self.plans_snapshot(db),summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
     def add_manual_load(self,data,now=None):
         now=time.time() if now is None else now
         required={"origin","destination","vehicle","pickup","loaded","return_mi","pay","tolls","minutes","weight","length","width","height","cargo"}
@@ -346,7 +347,22 @@ class Store:
                 item["plans"]+=1;item["done"]+=row["status"]=="done"
                 for field in ("gross","costs","net","miles"):item[field]=round(item[field]+m[field],2)
         unit_expenses={str(r["unit_id"]):r["total"] for r in db.execute("SELECT unit_id,ROUND(SUM(amount),2) total FROM fleet_expenses GROUP BY unit_id")}
-        return dict(drivers=drivers,units=units,expenses=expenses,totals=totals,maintenance=maintenance,plan_stats=stats,unit_expenses=unit_expenses)
+        for m in maintenance:
+            today=datetime.now(timezone.utc).date()
+            m["soon"]=not m["done"] and not m["due"] and ((m["due_miles"] is not None and m["due_miles"]-m["odometer"]<=500) or (m["due_date"] is not None and (datetime.fromisoformat(m["due_date"]).date()-today).days<=7))
+        return dict(drivers=drivers,units=units,expenses=expenses,totals=totals,maintenance=maintenance,plan_stats=stats,unit_expenses=unit_expenses,active_assignments=[dict(r) for r in db.execute("SELECT plan_id,unit_id,driver_id FROM plan_assignments WHERE status='assigned'")])
+    def command_snapshot(self,db,now):
+        # Independent ledgers: never count a plan as completed offer income.
+        plans=[(r,json.loads(r["payload"])) for r in db.execute("SELECT p.*,COALESCE(a.status,'planned') status FROM dispatch_plans p LEFT JOIN plan_assignments a ON a.plan_id=p.id")]
+        result={}
+        for period,cut in (("day",now-86400),("week",now-604800),("month",now-2592000),("all",0)):
+            groups={}
+            for v in VEHICLES:
+                items=[(r,m) for r,m in plans if r["profile"]==v and cut<=r["created"]<=now and r["status"]!="cancelled"]
+                groups[v]=dict(plans=len(items),assigned=sum(r["status"]=="assigned" for r,m in items),done=sum(r["status"]=="done" for r,m in items),historical=sum(bool(m.get("historical")) for r,m in items),gross=round(sum(m["gross"] for r,m in items),2),costs=round(sum(m["costs"] for r,m in items),2),net=round(sum(m["net"] for r,m in items),2),manual_expenses=round(db.execute("SELECT COALESCE(SUM(e.amount),0) FROM fleet_expenses e JOIN fleet_units u ON u.id=e.unit_id WHERE u.profile=? AND e.created BETWEEN ? AND ?",(v,cut,now)).fetchone()[0],2))
+            result[period]=groups
+        return result
+
     def fleet_action(self,kind,d,now=None):
         now=time.time() if now is None else now
         with self.lock,self.db() as db:
@@ -358,7 +374,20 @@ class Store:
                     db.execute("INSERT INTO fleet_drivers(alias,status,created) VALUES (?,?,?)",(alias,status,now))
                 else:
                     i=self.ident(d["id"])
+                    if status!="available" and db.execute("SELECT 1 FROM plan_assignments WHERE status='assigned' AND driver_id=?",(i,)).fetchone():raise ValueError("Finish or cancel the assigned plan first")
                     if db.execute("UPDATE fleet_drivers SET alias=?,status=? WHERE id=?",(alias,status,i)).rowcount!=1:raise ValueError("Driver not found")
+            elif kind=="driver-transfer":
+                if set(d)!={"driver_id","unit_id"}:raise ValueError("Invalid transfer")
+                driver=self.ident(d["driver_id"])
+                unit=None if d["unit_id"] is None else self.ident(d["unit_id"])
+                if not db.execute("SELECT 1 FROM fleet_drivers WHERE id=?",(driver,)).fetchone():raise ValueError("Driver not found")
+                old=[r["id"] for r in db.execute("SELECT id FROM fleet_units WHERE driver_id=?",(driver,))]
+                if unit is not None and not db.execute("SELECT 1 FROM fleet_units WHERE id=?",(unit,)).fetchone():raise ValueError("Vehicle not found")
+                for u in set(old+([unit] if unit is not None else [])):
+                    if db.execute("SELECT 1 FROM plan_assignments WHERE status='assigned' AND unit_id=?",(u,)).fetchone():raise ValueError("Finish or cancel the assigned plan before transferring")
+                db.execute("UPDATE fleet_units SET driver_id=NULL WHERE driver_id=?",(driver,))
+                if unit is not None:db.execute("UPDATE fleet_units SET driver_id=? WHERE id=?",(driver,unit))
+                db.execute("INSERT INTO fleet_changes(created,kind,payload) VALUES (?,?,?)",(now,kind,json.dumps(dict(driver_id=driver,from_units=old,to_unit=unit))))
             elif kind=="unit-save":
                 if set(d)!={"id","label","profile","driver_id","odometer","status"} or d["profile"] not in VEHICLES or d["status"] not in ("available","maintenance","off"):raise ValueError("Invalid vehicle")
                 label=self.label(d["label"]);odo=self.number(d["odometer"],0,2000000);driver=d["driver_id"]
@@ -373,6 +402,8 @@ class Store:
                     i=self.ident(d["id"])
                     old=db.execute("SELECT odometer FROM fleet_units WHERE id=?",(i,)).fetchone()
                     if not old or odo<old["odometer"]:raise ValueError("Vehicle missing or odometer decreased")
+                    previous=db.execute("SELECT * FROM fleet_units WHERE id=?",(i,)).fetchone()
+                    if (previous["driver_id"]!=driver or previous["profile"]!=d["profile"] or d["status"]!="available") and db.execute("SELECT 1 FROM plan_assignments WHERE status='assigned' AND unit_id=?",(i,)).fetchone():raise ValueError("Finish or cancel the assigned plan first")
                     db.execute("UPDATE fleet_units SET label=?,profile=?,driver_id=?,odometer=?,status=? WHERE id=?",(label,d["profile"],driver,odo,d["status"],i))
             elif kind=="expense-add":
                 if set(d)!={"unit_id","category","amount","odometer","note"} or d["category"] not in ("fuel","maintenance","tolls","insurance","other"):raise ValueError("Invalid expense")
@@ -407,6 +438,8 @@ class Store:
                     dr=db.execute("SELECT * FROM fleet_drivers WHERE id=?",(self.ident(driver),)).fetchone()
                     if not dr:raise ValueError("Driver not found")
                 if d["status"]=="assigned":
+                    if json.loads(p["payload"]).get("historical"):raise ValueError("Historical estimates cannot be assigned")
+                    if unit is not None and db.execute("SELECT 1 FROM maintenance_items m JOIN fleet_units u ON u.id=m.unit_id WHERE m.unit_id=? AND m.done=0 AND (m.due_miles<=u.odometer OR m.due_date<=?)",(unit,datetime.fromtimestamp(now,timezone.utc).date().isoformat())).fetchone():raise ValueError("Complete overdue maintenance before assigning")
                     if unit is None or driver is None or u["driver_id"]!=driver or u["status"]!="available" or dr["status"]!="available":raise ValueError("Choose available vehicle and its assigned driver")
                     if db.execute("SELECT 1 FROM plan_assignments WHERE plan_id!=? AND status='assigned' AND (unit_id=? OR driver_id=?)",(i,unit,driver)).fetchone():raise ValueError("Driver or vehicle already has an assigned plan")
                 db.execute("INSERT INTO plan_assignments VALUES (?,?,?,?) ON CONFLICT(plan_id) DO UPDATE SET unit_id=excluded.unit_id,driver_id=excluded.driver_id,status=excluded.status",(i,unit,driver,d["status"]))
@@ -432,7 +465,12 @@ class Store:
             result=json.loads(r["payload"])
             if r["saved_id"] is not None:return {**result,"id":r["saved_id"]}
             if now-r["created"]>86400:raise ValueError("Preview expired; recalculate")
-            i=db.execute("INSERT INTO dispatch_plans(created,profile,payload) VALUES (?,?,?)",(now,r["profile"],r["payload"])).lastrowid
+            for load in result["loads"]:
+                offer=db.execute("SELECT status,expires FROM offers WHERE id=?",(load["id"],)).fetchone()
+                if not offer or offer["status"]!="open" or offer["expires"]<=now:result["historical"]=True
+            payload=json.dumps(result)
+            i=db.execute("INSERT INTO dispatch_plans(created,profile,payload) VALUES (?,?,?)",(now,r["profile"],payload)).lastrowid
+            db.execute("UPDATE plan_drafts SET payload=? WHERE token=?",(payload,d["draft_token"]))
             db.execute("UPDATE plan_drafts SET saved_id=? WHERE token=?",(i,d["draft_token"]))
             return {**result,"id":i}
     def fleet_report(self):
@@ -450,7 +488,9 @@ class Store:
         return out.getvalue()
     def dispatch_plan(self,d,save=False,now=None):
         now=time.time() if now is None else now
-        if set(d)!={"ids","optimize","connector_miles","target_net_mile","target_net_hour"} or type(d["optimize"]) is not bool:raise ValueError("Invalid plan")
+        required={"ids","optimize","connector_miles","target_net_mile","target_net_hour"}
+        if not required<=set(d) or set(d)-required-{"allow_historical","driver_pay","overhead"} or type(d["optimize"]) is not bool or type(d.get("allow_historical",False)) is not bool:raise ValueError("Invalid plan")
+        payroll=self.number(d.get("driver_pay",0),0,100000);overhead=self.number(d.get("overhead",0),0,100000)
         ids=d["ids"]
         if not isinstance(ids,list) or not 1<=len(ids)<=6 or len({self.ident(i) for i in ids})!=len(ids):raise ValueError("Choose 1 to 6 different loads")
         connector=self.number(d["connector_miles"],0,2000);target_mile=self.number(d["target_net_mile"],0,100);target_hour=self.number(d["target_net_hour"],0,1000)
@@ -458,7 +498,7 @@ class Store:
             self.expire(db,now);c=self.config(db);v=c["vehicle"];p=c["profiles"][v]
             loads=[]
             for i in ids:
-                r=db.execute("SELECT * FROM offers WHERE id=? AND status='open' AND vehicle=?",(i,v)).fetchone()
+                r=db.execute("SELECT * FROM offers WHERE id=? AND vehicle=? AND (status='open' OR (status='expired' AND ?))",(i,v,d.get("allow_historical",False))).fetchone()
                 if not r:raise ValueError("Load expired or profile changed")
                 loads.append(dict(r))
             # Optimize only a known-city connection score; no road mileage is inferred.
@@ -480,6 +520,7 @@ class Store:
                 candidates=[(s,tuple(x["id"] for x in order),order) for order in itertools.permutations(loads) if (s:=score(order)) is not None]
                 if not candidates:raise ValueError("Unknown city connection: use manual order")
                 loads=list(min(candidates,key=lambda x:(x[0],x[1]))[2])
+            original_gap=score([next(o for o in loads if o["id"]==i) for i in ids])
             gap=score(loads)
             # User confirms inter-load miles separately. Preserve entire individual toll estimates, conservatively.
             miles=loads[0]["pickup"]+sum(o["loaded"] for o in loads)+connector+loads[-1]["return_mi"]
@@ -489,9 +530,10 @@ class Store:
                 fuel=round(miles*p["fuel_price"]/p["mpg"],2);wear=round(miles*p["wear_mile"],2);costs=round(fuel+wear+tolls,2)
             else:fuel=wear=None;costs=round(miles*p["cost_mile"]+tolls,2)
             minutes=math.ceil(miles/p["avg_speed"]*60+len(loads)*p["service_minutes"])
+            costs=round(costs+payroll+overhead,2)
             net=round(pay-costs,2)
             recommended=float(Decimal(str(costs+max(target_mile*miles,target_hour*minutes/60))).quantize(Decimal(".01"),rounding=ROUND_CEILING))
-            result=dict(loads=[dict(id=o["id"],origin=o["origin"],destination=o["destination"],pay=o["pay"],loaded=o["loaded"]) for o in loads],optimized=d["optimize"],straight_gap=None if gap is None else round(gap,2),connector_miles=connector,miles=round(miles,2),gross=pay,tolls=tolls,costs=costs,fuel=fuel,wear=wear,minutes=minutes,net=net,net_mile=round(net/miles,2),net_hour=round(net*60/minutes,2),recommended=round(recommended,2),target_net_mile=target_mile,target_net_hour=target_hour,mode="simulation_only")
+            result=dict(loads=[dict(id=o["id"],origin=o["origin"],destination=o["destination"],pay=o["pay"],loaded=o["loaded"]) for o in loads],historical=any(o["status"]=="expired" for o in loads),driver_pay=payroll,overhead=overhead,empty_miles=round(loads[0]["pickup"]+connector+loads[-1]["return_mi"],2),original_gap=None if original_gap is None else round(original_gap,2),optimized=d["optimize"],straight_gap=None if gap is None else round(gap,2),connector_miles=connector,miles=round(miles,2),gross=pay,tolls=tolls,costs=costs,fuel=fuel,wear=wear,minutes=minutes,net=net,net_mile=round(net/miles,2),net_hour=round(net*60/minutes,2),recommended=round(recommended,2),target_net_mile=target_mile,target_net_hour=target_hour,mode="simulation_only")
             if save:db.execute("INSERT INTO dispatch_plans(created,profile,payload) VALUES (?,?,?)",(now,v,json.dumps(result)))
             return result
     def expenses_csv(self):

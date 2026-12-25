@@ -111,3 +111,57 @@ def street_map(data,token,client=None):
     except httpx.HTTPError:raise RouteError("route_unavailable") from None
     finally:
         if own:client.close()
+
+def optimize_connections(data,token,client=None):
+    """Road matrix for 2–6 sequential pickup/delivery jobs, never a booking.
+    Coordinates are transient; only reviewed order/mileage returned."""
+    import itertools
+    if not token:raise RouteError("not_configured")
+    if set(data)!={"loads","consent"} or data["consent"] is not True:raise RouteError("invalid_route")
+    loads=data["loads"]
+    if not isinstance(loads,list) or not 2<=len(loads)<=6:raise RouteError("invalid_route")
+    seen=set()
+    for row in loads:
+        if not isinstance(row,dict) or set(row)!={"id","origin","destination"} or type(row["id"]) is not int or row["id"]<=0 or row["id"] in seen:raise RouteError("invalid_route")
+        seen.add(row["id"])
+        if any(not isinstance(row[k],str) or not 2<=len(row[k].strip())<=250 for k in ("origin","destination")):raise RouteError("invalid_address")
+    for name in ("httpx","httpcore"):logging.getLogger(name).setLevel(logging.WARNING)
+    own=client is None
+    if own:client=httpx.Client(timeout=3,follow_redirects=False)
+    start=time.monotonic()
+    def get(path,params):
+        if time.monotonic()-start>22:raise RouteError("route_timeout")
+        r=client.get(HOST+path,params={**params,"access_token":token})
+        if r.status_code==429:raise RouteError("route_rate_limit")
+        if r.status_code!=200:raise RouteError("route_unavailable")
+        return r.json()
+    try:
+        coords=[];matched=[];cache={}
+        for row in loads:
+            for k in ("origin","destination"):
+                name=row[k].strip()
+                if name not in cache:
+                    f=get("/search/geocode/v6/forward",{"q":name,"country":"US","limit":1,"autocomplete":"false","permanent":"false","types":"address,street,postcode,place"})["features"][0]
+                    cache[name]=(coordinate(f["geometry"]["coordinates"][:2]),str(f["properties"].get("full_address") or f["properties"].get("name") or name)[:300])
+                pt,label=cache[name];coords.append(pt);matched.append(label)
+        n=len(loads)
+        r=get("/directions-matrix/v1/mapbox/driving/"+";".join(",".join(map(str,c)) for c in coords),{"sources":";".join(str(2*i+1) for i in range(n)),"destinations":";".join(str(2*i) for i in range(n)),"annotations":"distance,duration"})
+        if r.get("code")!="Ok":raise RouteError("route_unavailable")
+        distances=r["distances"];durations=r["durations"]
+        def calc(order):
+            total=mins=0
+            for a,b in zip(order,order[1:]):
+                d,t=distances[a][b],durations[a][b]
+                if any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in (d,t)):return None
+                total+=d;mins+=t
+            return total,mins
+        # Minimize inter-load road distance only; first pickup and final return remain separate estimates.
+        candidates=[(m[0],m[1],o) for o in itertools.permutations(range(n)) if (m:=calc(o)) is not None]
+        if not candidates:raise RouteError("route_unavailable")
+        dist,seconds,order=min(candidates);baseline=calc(tuple(range(n)))
+        return {"provider":"Mapbox driving matrix","ids":[loads[i]["id"] for i in order],"connector_miles":round(dist/1609.344,2),"connector_minutes":math.ceil(seconds/60),"baseline_miles":round(baseline[0]/1609.344,2) if baseline else None,"matches":matched}
+    except (httpx.HTTPError,ValueError,KeyError,IndexError,TypeError,AttributeError) as e:
+        if isinstance(e,RouteError):raise
+        raise RouteError("route_unavailable") from None
+    finally:
+        if own:client.close()
