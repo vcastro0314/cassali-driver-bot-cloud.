@@ -79,7 +79,10 @@ class Store:
     def __init__(self,path):
         self.path=path; self.lock=threading.RLock()
         with self.db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        with self.db() as db:
             db.executescript('''
+            CREATE TABLE IF NOT EXISTS fleet_demo_positions (unit_id INTEGER PRIMARY KEY, city TEXT NOT NULL, updated REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_changes (id INTEGER PRIMARY KEY, created REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_drivers (id INTEGER PRIMARY KEY, alias TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS fleet_units (id INTEGER PRIMARY KEY, label TEXT NOT NULL, profile TEXT NOT NULL, driver_id INTEGER, odometer REAL NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
@@ -205,6 +208,7 @@ class Store:
         if db.execute("SELECT 1 FROM offers WHERE status='accepted' LIMIT 1").fetchone(): raise ValueError("A simulated delivery is already active")
         o=db.execute("SELECT * FROM offers WHERE id=?",(id,)).fetchone()
         if not o or o["status"]!="open": raise ValueError("Offer no longer available")
+        if id in self.active_load_ids(db): raise ValueError("Load already allocated to a simulated fleet plan")
         result=evaluate(o,c["profiles"][c["vehicle"]],c["vehicle"])
         if not result["eligible"]: raise ValueError("Offer does not meet your filters")
         db.execute("UPDATE offers SET status='accepted',accepted_at=?,method=?,accepted_metrics=?,due_at=?,sim_speed=? WHERE id=? AND status='open'",(now,method,json.dumps(result),now+result["minutes"]*60/c["speed"],c["speed"],id))
@@ -224,10 +228,10 @@ class Store:
                     new=self.add(db,now,choice)
                     if new is not None:break
             if c["auto"] and not db.execute("SELECT 1 FROM offers WHERE status='accepted'").fetchone():
-                candidates=[]
+                candidates=[];locked=self.active_load_ids(db)
                 for o in db.execute("SELECT * FROM offers WHERE status='open' AND expires>? AND vehicle=? AND source='synthetic'",(now,c["vehicle"])):
                     e=evaluate(o,c["profiles"][c["vehicle"]],c["vehicle"])
-                    if e["eligible"]: candidates.append((e["score"],e["per_hour"],e["net"],o["id"]))
+                    if e["eligible"] and o["id"] not in locked: candidates.append((e["score"],e["per_hour"],e["net"],o["id"]))
                 if candidates: self.accept(db,max(candidates)[3],"auto_sim",now)
             return new
     def snapshot(self,now=None):
@@ -295,7 +299,7 @@ class Store:
                     else:g["fuel"]+=m["fuel"];g["wear"]+=m["wear"]
                     g["tolls"]+=m.get("tolls",r["tolls"] or 0)
                 finance[period]={v:{k:round(n,2) for k,n in g.items()} for v,g in grouped.items()}
-            return dict(config=c,offers=records,board=board,finance=finance,command=self.command_snapshot(db,now),archived=[dict(id=r["id"],origin=r["origin"],destination=r["destination"],pay=r["pay"],expires=r["expires"],vehicle=r["vehicle"],status=r["status"]) for r in db.execute("SELECT id,origin,destination,pay,expires,vehicle,status FROM offers WHERE vehicle=? AND status='expired' ORDER BY expires DESC LIMIT 100",(v,))],fleet=self.fleet_snapshot(db),plans=self.plans_snapshot(db),summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
+            return dict(config=c,offers=records,board=board,finance=finance,command=self.command_snapshot(db,now),archived=[dict(id=r["id"],origin=r["origin"],destination=r["destination"],pay=r["pay"],expires=r["expires"],vehicle=r["vehicle"],status=r["status"]) for r in db.execute("SELECT id,origin,destination,pay,expires,vehicle,status FROM offers WHERE vehicle=? AND status='expired' ORDER BY expires DESC LIMIT 100",(v,))],fleet=self.fleet_snapshot(db,now),plans=self.plans_snapshot(db,now),summary=dict(net=net,completed=sum(r["status"]=="completed" for r in accepted),analyzed=count,active=active,active_due=active_row["due_at"] if active_row else None,delivery=delivery,periods=periods,analytics=analytics),now=now,mode="simulation_only")
     def add_manual_load(self,data,now=None):
         now=time.time() if now is None else now
         required={"origin","destination","vehicle","pickup","loaded","return_mi","pay","tolls","minutes","weight","length","width","height","cargo"}
@@ -330,14 +334,16 @@ class Store:
     def ident(value):
         if type(value) is not int or value<1:raise ValueError("Invalid ID")
         return value
-    def fleet_snapshot(self,db):
+    def fleet_snapshot(self,db,now=None):
+        now=time.time() if now is None else now
+        today=datetime.fromtimestamp(now,timezone.utc).date()
         drivers=[dict(r) for r in db.execute("SELECT * FROM fleet_drivers ORDER BY id")]
         units=[dict(r) for r in db.execute("SELECT * FROM fleet_units ORDER BY id")]
         expenses=[dict(r) for r in db.execute("SELECT * FROM fleet_expenses ORDER BY id DESC LIMIT 100")]
         totals=[dict(r) for r in db.execute("SELECT category,ROUND(SUM(amount),2) amount,COUNT(*) count FROM fleet_expenses GROUP BY category")]
         maintenance=[dict(r) for r in db.execute("SELECT m.*,u.label,u.odometer FROM maintenance_items m JOIN fleet_units u ON u.id=m.unit_id ORDER BY m.done,m.id DESC")]
         for m in maintenance:
-            m["due"]=not m["done"] and ((m["due_miles"] is not None and m["odometer"]>=m["due_miles"]) or (m["due_date"] is not None and m["due_date"]<=datetime.now(timezone.utc).date().isoformat()))
+            m["due"]=not m["done"] and ((m["due_miles"] is not None and m["odometer"]>=m["due_miles"]) or (m["due_date"] is not None and m["due_date"]<=today.isoformat()))
         stats={"drivers":{},"units":{}}
         for row in db.execute("SELECT a.driver_id,a.unit_id,a.status,p.payload FROM plan_assignments a JOIN dispatch_plans p ON p.id=a.plan_id WHERE a.status!='cancelled'"):
             m=json.loads(row["payload"])
@@ -348,9 +354,34 @@ class Store:
                 for field in ("gross","costs","net","miles"):item[field]=round(item[field]+m[field],2)
         unit_expenses={str(r["unit_id"]):r["total"] for r in db.execute("SELECT unit_id,ROUND(SUM(amount),2) total FROM fleet_expenses GROUP BY unit_id")}
         for m in maintenance:
-            today=datetime.now(timezone.utc).date()
             m["soon"]=not m["done"] and not m["due"] and ((m["due_miles"] is not None and m["due_miles"]-m["odometer"]<=500) or (m["due_date"] is not None and (datetime.fromisoformat(m["due_date"]).date()-today).days<=7))
-        return dict(drivers=drivers,units=units,expenses=expenses,totals=totals,maintenance=maintenance,plan_stats=stats,unit_expenses=unit_expenses,active_assignments=[dict(r) for r in db.execute("SELECT plan_id,unit_id,driver_id FROM plan_assignments WHERE status='assigned'")])
+        positions={r["unit_id"]:dict(r) for r in db.execute("SELECT * FROM fleet_demo_positions")}
+        ready=self.ready_units(db,now)
+        return dict(ready_units=ready,positions=positions,drivers=drivers,units=units,expenses=expenses,totals=totals,maintenance=maintenance,plan_stats=stats,unit_expenses=unit_expenses,active_assignments=[dict(r) for r in db.execute("SELECT plan_id,unit_id,driver_id FROM plan_assignments WHERE status='assigned'")])
+    def active_load_ids(self,db,exclude=None):
+        return {x["id"] for r in db.execute("SELECT p.payload,p.id FROM dispatch_plans p JOIN plan_assignments a ON a.plan_id=p.id WHERE a.status='assigned'") if r["id"]!=exclude for x in json.loads(r["payload"])["loads"]}
+    def ready_units(self,db,now):
+        today=datetime.fromtimestamp(now,timezone.utc).date().isoformat()
+        return [dict(r) for r in db.execute("""SELECT u.id unit_id,u.label,u.profile,u.driver_id,d.alias,
+             (SELECT COUNT(*) FROM plan_assignments a WHERE a.driver_id=d.id AND a.status='done') done_count,
+             EXISTS(SELECT 1 FROM maintenance_items m WHERE m.unit_id=u.id AND m.done=0 AND
+                 (m.due_miles<=u.odometer+500 OR m.due_date<=date(?, '+7 days'))) maintenance_soon
+            FROM fleet_units u JOIN fleet_drivers d ON d.id=u.driver_id
+            WHERE u.status='available' AND d.status='available'
+            AND NOT EXISTS(SELECT 1 FROM maintenance_items m WHERE m.unit_id=u.id AND m.done=0 AND (m.due_miles<=u.odometer OR m.due_date<=?))
+            AND NOT EXISTS(SELECT 1 FROM plan_assignments a WHERE a.status='assigned' AND (a.unit_id=u.id OR a.driver_id=d.id))
+            ORDER BY maintenance_soon,done_count,u.id""",(today,today))]
+    def plan_available(self,db,payload,now,exclude=None):
+        if payload.get("historical"): return False
+        locked=self.active_load_ids(db,exclude)
+        for x in payload["loads"]:
+            r=db.execute("SELECT status,expires FROM offers WHERE id=?",(x["id"],)).fetchone()
+            if not r or r["status"]!="open" or r["expires"]<=now or x["id"] in locked:return False
+        return True
+    def storage_status(self):
+        with self.lock,self.db() as db:
+            tables=("fleet_drivers","fleet_units","offers","dispatch_plans","plan_assignments","maintenance_items","fleet_expenses","manual_estimates")
+            return dict(mode="simulation_only",integrity=db.execute("PRAGMA quick_check").fetchone()[0],counts={t:db.execute("SELECT COUNT(*) FROM "+t).fetchone()[0] for t in tables},journal=db.execute("PRAGMA journal_mode").fetchone()[0],db_path=str(Path(self.path).resolve()))
     def command_snapshot(self,db,now):
         # Independent ledgers: never count a plan as completed offer income.
         plans=[(r,json.loads(r["payload"])) for r in db.execute("SELECT p.*,COALESCE(a.status,'planned') status FROM dispatch_plans p LEFT JOIN plan_assignments a ON a.plan_id=p.id")]
@@ -366,7 +397,14 @@ class Store:
     def fleet_action(self,kind,d,now=None):
         now=time.time() if now is None else now
         with self.lock,self.db() as db:
-            if kind=="driver-save":
+            if kind=="demo-position":
+                if set(d)!={"unit_id","city"}:raise ValueError("Invalid demo position")
+                i=self.ident(d["unit_id"]);city=d["city"]
+                if city is not None and (not isinstance(city,str) or city not in CITY_POINTS):raise ValueError("Choose a known example city")
+                if not db.execute("SELECT 1 FROM fleet_units WHERE id=?",(i,)).fetchone():raise ValueError("Vehicle not found")
+                if city is None:db.execute("DELETE FROM fleet_demo_positions WHERE unit_id=?",(i,))
+                else:db.execute("INSERT INTO fleet_demo_positions VALUES (?,?,?) ON CONFLICT(unit_id) DO UPDATE SET city=excluded.city,updated=excluded.updated",(i,city,now))
+            elif kind=="driver-save":
                 if set(d)!={"id","alias","status"} or d["status"] not in ("available","off","busy","resting"):raise ValueError("Invalid driver")
                 alias=self.label(d["alias"]);status=d["status"]
                 if d["id"] is None:
@@ -438,14 +476,28 @@ class Store:
                     dr=db.execute("SELECT * FROM fleet_drivers WHERE id=?",(self.ident(driver),)).fetchone()
                     if not dr:raise ValueError("Driver not found")
                 if d["status"]=="assigned":
-                    if json.loads(p["payload"]).get("historical"):raise ValueError("Historical estimates cannot be assigned")
+                    previous=db.execute("SELECT * FROM plan_assignments WHERE plan_id=?",(i,)).fetchone()
+                    same=previous and previous["status"]=="assigned" and previous["unit_id"]==unit and previous["driver_id"]==driver
+                    if not same and not self.plan_available(db,json.loads(p["payload"]),now,i):raise ValueError("Plan unavailable: expired, captured, historical or allocated load")
+                    if previous and previous["status"] in ("done","cancelled"):raise ValueError("Closed plan; create a new estimate")
                     if unit is not None and db.execute("SELECT 1 FROM maintenance_items m JOIN fleet_units u ON u.id=m.unit_id WHERE m.unit_id=? AND m.done=0 AND (m.due_miles<=u.odometer OR m.due_date<=?)",(unit,datetime.fromtimestamp(now,timezone.utc).date().isoformat())).fetchone():raise ValueError("Complete overdue maintenance before assigning")
                     if unit is None or driver is None or u["driver_id"]!=driver or u["status"]!="available" or dr["status"]!="available":raise ValueError("Choose available vehicle and its assigned driver")
                     if db.execute("SELECT 1 FROM plan_assignments WHERE plan_id!=? AND status='assigned' AND (unit_id=? OR driver_id=?)",(i,unit,driver)).fetchone():raise ValueError("Driver or vehicle already has an assigned plan")
+                old=db.execute("SELECT * FROM plan_assignments WHERE plan_id=?",(i,)).fetchone()
+                if old and old["status"] in ("done","cancelled") and (old["status"]!=d["status"] or old["unit_id"]!=unit or old["driver_id"]!=driver):raise ValueError("Closed plan cannot be changed")
+                if old and old["status"]=="assigned" and d["status"] in ("done","cancelled") and (old["unit_id"]!=unit or old["driver_id"]!=driver):raise ValueError("Keep the assigned driver and unit when closing")
+                db.execute("INSERT INTO fleet_changes(created,kind,payload) VALUES (?,?,?)",(now,kind,json.dumps(d)))
                 db.execute("INSERT INTO plan_assignments VALUES (?,?,?,?) ON CONFLICT(plan_id) DO UPDATE SET unit_id=excluded.unit_id,driver_id=excluded.driver_id,status=excluded.status",(i,unit,driver,d["status"]))
             else:raise ValueError("Invalid action")
-    def plans_snapshot(self,db):
-        return [dict(id=r["id"],created=r["created"],profile=r["profile"],**json.loads(r["payload"]),assignment={"unit_id":r["unit_id"],"driver_id":r["driver_id"],"status":r["status"] or "planned"}) for r in db.execute("SELECT p.*,a.unit_id,a.driver_id,a.status FROM dispatch_plans p LEFT JOIN plan_assignments a ON p.id=a.plan_id ORDER BY p.id DESC LIMIT 100")]
+    def plans_snapshot(self,db,now=None):
+        now=time.time() if now is None else now
+        plans=[]
+        ready=self.ready_units(db,now)
+        for r in db.execute("SELECT p.*,a.unit_id,a.driver_id,a.status FROM dispatch_plans p LEFT JOIN plan_assignments a ON p.id=a.plan_id ORDER BY p.id DESC LIMIT 100"):
+            m=json.loads(r["payload"]);status=r["status"] or "planned"
+            available=status=="planned" and self.plan_available(db,m,now,r["id"])
+            plans.append(dict(id=r["id"],created=r["created"],profile=r["profile"],**m,assignable=available,recommendations=[u for u in ready if u["profile"]==r["profile"]] if available else [],assignment={"unit_id":r["unit_id"],"driver_id":r["driver_id"],"status":status}))
+        return plans
     def preview_draft(self,d,now=None):
         now=time.time() if now is None else now
         with self.lock:
